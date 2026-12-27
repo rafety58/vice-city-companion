@@ -1,9 +1,11 @@
 use std::{
+    ffi::{c_char, c_void},
     fs,
     path::PathBuf,
+    slice, str,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
@@ -13,6 +15,7 @@ use pengvin_mod::input::{
 };
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
+use vise_bridge::ViseBridgeMod;
 
 const EXPECTED_BUILD: u32 = 1794606036;
 
@@ -25,6 +28,207 @@ const CREATE_PED_ASYNC: u64 = 0x84FAC91ED5FE7B56;
 
 // German Shepherd (male): preserved as the default model.
 const DOG_MODEL: u64 = 0x1CFE14F55D98CE23;
+
+const VISE_FOCUS_EVENT: &str = "vice_city_companion:focus";
+const VISE_COMMAND_EVENT: &str = "vice_city_companion:command";
+const VISE_EMIT_EVENT_TOPIC: &str = "vise:emit_event";
+const FOCUS_EVENT_HEARTBEAT_FRAMES: u32 = 15;
+
+// ABI-compatible prefix of vise_host_api_v1 through unsubscribe_event.
+// Function slots are pointer-sized, matching the C API table.
+#[repr(C)]
+#[allow(dead_code)]
+struct ViseHostApiPrefix {
+    size: u32,
+    abi_major: u16,
+    abi_minor: u16,
+    ctx: *mut c_void,
+    _log: usize,
+    _register_tick: usize,
+    _unregister_tick: usize,
+    _query_capability: usize,
+    _register_ui: usize,
+    _unregister_ui: usize,
+    _invoke_native: usize,
+    _invoke_interface: usize,
+    _resolve_native_name: usize,
+    _is_menu_open: usize,
+    _target_image: usize,
+    subscribe_event: usize,
+    unsubscribe_event: usize,
+}
+
+// Verify the prefix offsets against the VISE ABI 1.3 layout.
+const _: () = assert!(std::mem::offset_of!(ViseHostApiPrefix, subscribe_event) == 104);
+const _: () = assert!(std::mem::size_of::<ViseHostApiPrefix>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ViseStrView {
+    data: *const c_char,
+    len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ViseHandle {
+    id: u32,
+    generation: u32,
+}
+
+#[repr(C)]
+struct VisePluginInfoV1 {
+    size: u32,
+    abi_major: u16,
+    abi_minor: u16,
+    name: ViseStrView,
+    version: ViseStrView,
+    author: ViseStrView,
+}
+
+type ViseEventFn =
+    unsafe extern "C" fn(user: *mut c_void, name: ViseStrView, payload_json: ViseStrView);
+
+type ViseSubscribeEventFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    name: ViseStrView,
+    callback: ViseEventFn,
+    user: *mut c_void,
+    out_handle: *mut ViseHandle,
+) -> i32;
+
+type ViseUnsubscribeEventFn = unsafe extern "C" fn(ctx: *mut c_void, handle: ViseHandle) -> i32;
+
+struct ViseSubscription {
+    ctx: usize,
+    unsubscribe_fn: usize,
+    handle: ViseHandle,
+}
+
+static COMPANION_INSTANCE: AtomicUsize = AtomicUsize::new(0);
+static VISE_SUBSCRIPTION: Mutex<Option<ViseSubscription>> = Mutex::new(None);
+
+// Serializes event callbacks against NativeMod::shutdown.
+static VISE_CALLBACK_GUARD: Mutex<()> = Mutex::new(());
+
+fn vise_string_view(value: &'static str) -> ViseStrView {
+    ViseStrView {
+        data: value.as_ptr().cast::<c_char>(),
+        len: value.len(),
+    }
+}
+
+fn unsubscribe_vise_command_subscription() {
+    let subscription = VISE_SUBSCRIPTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+
+    if let Some(subscription) = subscription {
+        if subscription.unsubscribe_fn != 0 {
+            let unsubscribe: ViseUnsubscribeEventFn =
+                unsafe { std::mem::transmute(subscription.unsubscribe_fn) };
+
+            let _ = unsafe { unsubscribe(subscription.ctx as *mut c_void, subscription.handle) };
+        }
+    }
+}
+
+// Called by VISE when the companion is registered as a native plugin.
+unsafe extern "C" fn vise_plugin_init(host_ptr: *const c_void, info_ptr: *mut c_void) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        const VISE_OK: i32 = 0;
+        const VISE_ERR_INVALID_ARG: i32 = 1;
+        const VISE_ERR_ABI_MISMATCH: i32 = 2;
+        const VISE_ERR_NOT_SUPPORTED: i32 = 3;
+        const VISE_ERR_UNAVAILABLE: i32 = 7;
+        const VISE_ERR_ALREADY_REGISTERED: i32 = 4;
+
+        if host_ptr.is_null() || info_ptr.is_null() {
+            return VISE_ERR_INVALID_ARG;
+        }
+
+        // The metadata views reference static strings and remain valid
+        // for the lifetime of the plugin.
+        let info = &mut *info_ptr.cast::<VisePluginInfoV1>();
+
+        *info = VisePluginInfoV1 {
+            size: std::mem::size_of::<VisePluginInfoV1>() as u32,
+            abi_major: 1,
+            abi_minor: 3,
+            name: vise_string_view("Vice City Companion"),
+            version: vise_string_view("0.3.4"),
+            author: vise_string_view("Katie"),
+        };
+
+        let api = &*host_ptr.cast::<ViseHostApiPrefix>();
+
+        if (api.size as usize) < std::mem::size_of::<ViseHostApiPrefix>()
+            || api.abi_major != 1
+            || api.abi_minor < 3
+        {
+            return VISE_ERR_ABI_MISMATCH;
+        }
+
+        if api.ctx.is_null() || api.subscribe_event == 0 || api.unsubscribe_event == 0 {
+            return VISE_ERR_NOT_SUPPORTED;
+        }
+
+        let instance = COMPANION_INSTANCE.load(Ordering::Acquire);
+
+        if instance == 0 {
+            return VISE_ERR_UNAVAILABLE;
+        }
+
+        let subscribe: ViseSubscribeEventFn = std::mem::transmute(api.subscribe_event);
+
+        let mut handle = ViseHandle {
+            id: 0,
+            generation: 0,
+        };
+
+        let status = subscribe(
+            api.ctx,
+            vise_string_view(VISE_COMMAND_EVENT),
+            on_vise_command_event,
+            instance as *mut c_void,
+            &mut handle,
+        );
+
+        if status != VISE_OK {
+            return status;
+        }
+
+        let mut subscription = VISE_SUBSCRIPTION.lock().unwrap_or_else(|e| e.into_inner());
+
+        if subscription.is_some() {
+            let unsubscribe: ViseUnsubscribeEventFn = std::mem::transmute(api.unsubscribe_event);
+
+            let _ = unsubscribe(api.ctx, handle);
+            return VISE_ERR_ALREADY_REGISTERED;
+        }
+
+        *subscription = Some(ViseSubscription {
+            ctx: api.ctx as usize,
+            unsubscribe_fn: api.unsubscribe_event,
+            handle,
+        });
+
+        VISE_OK
+    }))
+    .unwrap_or(8)
+}
+
+// Called by VISE before the plugin session is destroyed.
+unsafe extern "C" fn vise_plugin_shutdown(_host_ptr: *const c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _callback_guard = VISE_CALLBACK_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        unsubscribe_vise_command_subscription();
+    }));
+}
 
 #[derive(Clone, Copy)]
 struct DogVariant {
@@ -542,6 +746,39 @@ impl WheelState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FocusInteractionMenuState {
+    target: Option<EntityRef>,
+    menu_target: Option<EntityRef>,
+    last_sent_frame: u32,
+}
+
+impl FocusInteractionMenuState {
+    fn new() -> Self {
+        Self {
+            target: None,
+            menu_target: None,
+            last_sent_frame: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TargetedCommand {
+    Follow,
+    Stay,
+    Sit,
+    LieDown,
+    Sniff,
+    Dig,
+}
+
+#[derive(Clone, Copy)]
+struct PendingTargetedCommand {
+    entity: EntityRef,
+    command: TargetedCommand,
+}
+
 fn wheel_option_count(wheel: &WheelState) -> usize {
     match wheel.view {
         WheelView::Commands | WheelView::Breeds | WheelView::Pack => 8,
@@ -617,6 +854,9 @@ struct ViceCityCompanion {
     scan_requested: AtomicBool,
     dismiss_requested: Mutex<Option<EntityRef>>,
     wheel: Mutex<WheelState>,
+    focus_menu: Mutex<FocusInteractionMenuState>,
+    vise_bridge: ViseBridgeMod,
+    pending_targeted_command: Mutex<Option<PendingTargetedCommand>>,
     wheel_action_id: AtomicU32,
     selected_variant: AtomicU32,
     selection_path: PathBuf,
@@ -683,6 +923,16 @@ impl NativeMod for ViceCityCompanion {
             scan_requested: AtomicBool::new(false),
             dismiss_requested: Mutex::new(None),
             wheel: Mutex::new(WheelState::new()),
+            focus_menu: Mutex::new(FocusInteractionMenuState::new()),
+            vise_bridge: ViseBridgeMod::build(
+                host.clone(),
+                "Vice City Companion",
+                Some(vise_plugin_init),
+                Some(vise_plugin_shutdown),
+                Some("scripts"),
+                None,
+            ),
+            pending_targeted_command: Mutex::new(None),
             wheel_action_id: AtomicU32::new(0),
             selected_variant: AtomicU32::new(selected_variant as u32),
             selection_path,
@@ -706,6 +956,12 @@ impl NativeMod for ViceCityCompanion {
             .consume(true)
             .on_trigger(companion_wheel_action, 0)
             .ok_or_else(|| "Could not register the companion command wheel hotkey.".to_owned())?;
+
+        // VISE may initialize the child plugin synchronously inside
+        // register_bridge(), so publish the instance pointer first.
+        COMPANION_INSTANCE.store(std::ptr::from_ref(self) as usize, Ordering::Release);
+
+        self.vise_bridge.register_bridge();
 
         self.wheel_action_id.store(action_id, Ordering::Release);
 
@@ -957,6 +1213,7 @@ impl NativeMod for ViceCityCompanion {
 
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         self.tick_scenario_probe(&natives, frame);
+        self.tick_focus_interaction_menu(&natives, frame, &runtime);
 
         // Forget entities removed by the game, missions, or other mods.
         runtime.dogs.retain(|dog| {
@@ -1035,6 +1292,8 @@ impl NativeMod for ViceCityCompanion {
                 self.host.toast("That dog is no longer in your pack.", 2500);
             }
         }
+
+        self.tick_targeted_menu_command(&natives, frame, &runtime);
 
         // Commands are broadcast to every current companion.
         let dig_requested = self.dig_requested.swap(false, Ordering::AcqRel);
@@ -1546,10 +1805,175 @@ impl NativeMod for ViceCityCompanion {
     }
 
     fn shutdown(&self) {
+        {
+            let _callback_guard = VISE_CALLBACK_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            unsubscribe_vise_command_subscription();
+
+            COMPANION_INSTANCE.store(0, Ordering::Release);
+        }
+
+        self.vise_bridge.shutdown_bridge();
+
         self.host.log(
             LogLevel::Info,
             "Vice City Companion shutting down. Existing companion entities are left in the world.",
         );
+    }
+}
+
+fn entity_ref_hex(entity: EntityRef) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(32);
+    for byte in entity
+        .0
+        .to_le_bytes()
+        .into_iter()
+        .chain(entity.1.to_le_bytes())
+    {
+        write!(&mut output, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    output
+}
+
+fn parse_entity_ref_hex(value: &str) -> Option<EntityRef> {
+    if value.len() != 32 {
+        return None;
+    }
+
+    let mut bytes = [0u8; 16];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes[index] = u8::from_str_radix(pair, 16).ok()?;
+    }
+
+    Some((
+        u64::from_le_bytes(bytes[..8].try_into().ok()?),
+        u64::from_le_bytes(bytes[8..].try_into().ok()?),
+    ))
+}
+
+unsafe extern "C" fn on_vise_command_event(
+    user: *mut c_void,
+    _name: ViseStrView,
+    payload: ViseStrView,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _callback_guard = VISE_CALLBACK_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let instance = COMPANION_INSTANCE.load(Ordering::Acquire);
+
+        if user.is_null()
+            || instance == 0
+            || user as usize != instance
+            || payload.data.is_null()
+            || payload.len == 0
+            || payload.len > 1024
+        {
+            return;
+        }
+
+        // VISE event views are borrowed and valid only for this callback.
+        let bytes = unsafe { slice::from_raw_parts(payload.data.cast::<u8>(), payload.len) };
+
+        let Ok(payload_text) = str::from_utf8(bytes) else {
+            return;
+        };
+
+        // The callback user pointer is the live NativeMod instance.
+        let companion = unsafe { &*(user.cast::<ViceCityCompanion>()) };
+
+        handle_vise_menu_command(companion, payload_text);
+    }));
+}
+
+fn handle_vise_menu_command(companion: &ViceCityCompanion, payload: &str) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return;
+    };
+
+    let Some(command) = value.get("command").and_then(|v| v.as_str()) else {
+        return;
+    };
+
+    let Some(entity_hex) = value.get("entity").and_then(|v| v.as_str()) else {
+        return;
+    };
+
+    let Some(entity) = parse_entity_ref_hex(entity_hex) else {
+        return;
+    };
+
+    if command == "menu_open" {
+        let mut state = companion
+            .focus_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if state.target == Some(entity) {
+            state.menu_target = Some(entity);
+        }
+
+        return;
+    }
+
+    if command == "menu_close" {
+        // A selection emits its command immediately before menu_close.
+        // Keep the context latched until the tick consumes the command.
+        let pending = companion
+            .pending_targeted_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let command_waiting = pending.is_some_and(|request| request.entity == entity);
+
+        drop(pending);
+
+        if !command_waiting {
+            let mut state = companion
+                .focus_menu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            if state.menu_target == Some(entity) {
+                state.menu_target = None;
+            }
+        }
+
+        return;
+    }
+
+    let command = match command {
+        "follow" => TargetedCommand::Follow,
+        "stay" => TargetedCommand::Stay,
+        "sit" => TargetedCommand::Sit,
+        "lie_down" => TargetedCommand::LieDown,
+        "sniff" => TargetedCommand::Sniff,
+        "dig" => TargetedCommand::Dig,
+        _ => return,
+    };
+
+    let mut pending = companion
+        .pending_targeted_command
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let valid_context = {
+        let state = companion
+            .focus_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        state.target == Some(entity) && state.menu_target == Some(entity)
+    };
+
+    if valid_context {
+        *pending = Some(PendingTargetedCommand { entity, command });
     }
 }
 
@@ -1757,6 +2181,229 @@ fn resolve_strong_handle(host: Host, handle: u32) -> Option<usize> {
 }
 
 impl ViceCityCompanion {
+    fn entity_position(
+        natives: &pengvin_mod::hooks::Natives,
+        entity: EntityRef,
+    ) -> Option<[f32; 3]> {
+        let coords = unsafe { natives.call::<2>(GET_ENTITY_COORDS, &[entity.0, entity.1, 0]) }?;
+
+        let position = [
+            f32::from_bits(coords[0] as u32),
+            f32::from_bits((coords[0] >> 32) as u32),
+            f32::from_bits(coords[1] as u32),
+        ];
+
+        position
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(position)
+    }
+
+    fn nearest_companion(
+        natives: &pengvin_mod::hooks::Natives,
+        runtime: &Runtime,
+    ) -> Option<EntityRef> {
+        let player = unsafe { natives.call::<2>(PLAYER_PED_ID, &[]) }?;
+        if player[0] | player[1] == 0 {
+            return None;
+        }
+
+        let player_position = Self::entity_position(natives, (player[0], player[1]))?;
+        const MAX_DISTANCE_SQUARED: f32 = 25.0;
+
+        let mut nearest: Option<(EntityRef, f32)> = None;
+        for dog in &runtime.dogs {
+            let Some(position) = Self::entity_position(natives, dog.entity) else {
+                continue;
+            };
+
+            let dx = position[0] - player_position[0];
+            let dy = position[1] - player_position[1];
+            let dz = position[2] - player_position[2];
+            let distance_squared = dx * dx + dy * dy + dz * dz;
+
+            if !distance_squared.is_finite() || distance_squared > MAX_DISTANCE_SQUARED {
+                continue;
+            }
+
+            if nearest.is_none_or(|(_, best)| distance_squared < best) {
+                nearest = Some((dog.entity, distance_squared));
+            }
+        }
+
+        nearest.map(|(entity, _)| entity)
+    }
+
+    fn tick_focus_interaction_menu(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        frame: u32,
+        runtime: &Runtime,
+    ) {
+        let wheel_open = self.wheel.lock().unwrap_or_else(|e| e.into_inner()).open;
+
+        // Select the nearest registered companion instead of relying on
+        // GTA's transient interactive-focus state.
+        let proximity_target = if wheel_open {
+            None
+        } else {
+            Self::nearest_companion(natives, runtime)
+        };
+        let native_target = proximity_target;
+
+        let mut state = self.focus_menu.lock().unwrap_or_else(|e| e.into_inner());
+
+        if wheel_open {
+            state.menu_target = None;
+        }
+
+        let latched_target = state
+            .menu_target
+            .filter(|target| runtime.dogs.iter().any(|dog| dog.entity == *target));
+
+        if state.menu_target.is_some() && latched_target.is_none() {
+            state.menu_target = None;
+        }
+
+        let target = if wheel_open {
+            None
+        } else {
+            native_target.or(latched_target)
+        };
+
+        let changed = target != state.target;
+        let heartbeat_due =
+            frame.wrapping_sub(state.last_sent_frame) >= FOCUS_EVENT_HEARTBEAT_FRAMES;
+
+        let mut event_result = None;
+
+        if changed || heartbeat_due {
+            let payload = serde_json::json!({
+                "entity": target.map(entity_ref_hex).unwrap_or_default(),
+            })
+            .to_string();
+
+            let relay_payload = serde_json::json!({
+                "name": VISE_FOCUS_EVENT,
+                "payload": payload,
+            })
+            .to_string();
+
+            // VISE receives this PengVIn event and forwards it to its
+            // host event bus, where the Luau listener is subscribed.
+            let emitted = self
+                .host
+                .events()
+                .emit(VISE_EMIT_EVENT_TOPIC, &relay_payload, 0);
+            if changed {
+                let target_text = target
+                    .map(entity_ref_hex)
+                    .unwrap_or_else(|| "none".to_owned());
+                self.host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "VCC-DIAG relayed focus event target={} accepted={}",
+                        target_text, emitted
+                    ),
+                );
+            }
+            event_result = Some(emitted);
+
+            if emitted {
+                state.target = target;
+                state.last_sent_frame = frame;
+            }
+        }
+
+        if frame % 120 == 0 {
+            let proximity_target_text = proximity_target
+                .map(entity_ref_hex)
+                .unwrap_or_else(|| "none".to_owned());
+            let companion_target_text = target
+                .map(entity_ref_hex)
+                .unwrap_or_else(|| "none".to_owned());
+
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "VCC-DIAG proximity frame={} wheel_open={} dogs={} nearest_target={} companion_target={} changed={} heartbeat={} event_emit={:?}",
+                    frame,
+                    wheel_open,
+                    runtime.dogs.len(),
+                    proximity_target_text,
+                    companion_target_text,
+                    changed,
+                    heartbeat_due,
+                    event_result,
+                ),
+            );
+        }
+    }
+
+    fn tick_targeted_menu_command(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        frame: u32,
+        runtime: &Runtime,
+    ) {
+        let request = self
+            .pending_targeted_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        let Some(request) = request else {
+            return;
+        };
+
+        // Only accept a selection latched to the dog that was focused when its
+        // VISE list opened. Keep this latch until the queued command is consumed.
+        let valid_context = {
+            let mut state = self.focus_menu.lock().unwrap_or_else(|e| e.into_inner());
+            let valid =
+                state.target == Some(request.entity) && state.menu_target == Some(request.entity);
+            if state.menu_target == Some(request.entity) {
+                state.menu_target = None;
+            }
+            valid
+        };
+
+        if !valid_context || self.wheel.lock().unwrap_or_else(|e| e.into_inner()).open {
+            return;
+        }
+
+        let Some(slot) = runtime
+            .dogs
+            .iter()
+            .position(|dog| dog.entity == request.entity)
+        else {
+            self.host
+                .toast("That companion is no longer in your pack.", 2500);
+            return;
+        };
+
+        match request.command {
+            TargetedCommand::Follow => self.command_follow(natives, request.entity, slot),
+            TargetedCommand::Stay => self.command_stay(natives, request.entity),
+            TargetedCommand::Sit => {
+                self.command_scenario(natives, request.entity, SCENARIO_DOG_SIT, "sit", frame)
+            }
+            TargetedCommand::LieDown => self.command_scenario(
+                natives,
+                request.entity,
+                SCENARIO_DOG_REST,
+                "lie down",
+                frame,
+            ),
+            TargetedCommand::Sniff => {
+                self.command_scenario(natives, request.entity, SCENARIO_DOG_SNIFF, "sniff", frame)
+            }
+            TargetedCommand::Dig => {
+                self.command_scenario(natives, request.entity, SCENARIO_DOG_DIG, "dig", frame)
+            }
+        }
+    }
+
     fn delete_companion_entity(
         &self,
         natives: &pengvin_mod::hooks::Natives,

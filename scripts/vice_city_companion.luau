@@ -92,6 +92,8 @@ end
 
 local function dispatch(command: string)
     local target = menu_target
+    -- Dispatch to the companion captured when this menu session opened.
+    vise.log("[VCC-DIAG] dispatch command=" .. command .. " target=" .. tostring(target) .. " current=" .. tostring(current_hex))
     if target == nil or target ~= current_hex then
         finish_menu()
         return
@@ -101,16 +103,14 @@ local function dispatch(command: string)
 end
 
 local function apply_focus(next_hex: string?)
-    if next_hex == current_hex then
+    -- Proximity focus can move between dogs while the list is open.
+    -- Freeze the live focus until finish_menu() releases the captured target.
+    if menu_target ~= nil then
         return
     end
 
-    if menu_target ~= nil then
-        local old_target = menu_target
-        ListMenu.close()
-        emit("menu_close", old_target)
-        menu_target = nil
-        menu_page = nil
+    if next_hex == current_hex then
+        return
     end
 
     current_hex = next_hex
@@ -142,6 +142,8 @@ prompt = PromptHub.register({
         if current_hex == nil or menu_target ~= nil then
             return
         end
+        -- Capture the focused companion before opening the list. Every
+        -- selection in this menu session belongs to this entity.
         menu_target = current_hex
         emit("menu_open", menu_target)
         prompt:set_enabled(false)
@@ -177,6 +179,11 @@ end)
 local function handle_list(event: string?, row: number?)
     if event == nil or row == nil or event == "blocked" then
         return
+    end
+
+    if event == "picked" then
+        -- Low-volume trace of the row reported by the list-menu helper.
+        vise.log("[VCC-DIAG] picked page=" .. tostring(menu_page) .. " row=" .. tostring(row))
     end
 
     if menu_page == "main" then

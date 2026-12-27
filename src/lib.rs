@@ -748,7 +748,9 @@ impl WheelState {
 
 #[derive(Clone, Copy)]
 struct FocusInteractionMenuState {
+    // Companion currently selected by the proximity-focus system.
     target: Option<EntityRef>,
+    // Companion captured when its Command Companion list was opened.
     menu_target: Option<EntityRef>,
     last_sent_frame: u32,
 }
@@ -763,6 +765,8 @@ impl FocusInteractionMenuState {
     }
 }
 
+// Individual Command Companion actions; unlike the radial/keyboard flags,
+// these requests apply to one explicitly selected companion.
 #[derive(Clone, Copy)]
 enum TargetedCommand {
     Follow,
@@ -1910,6 +1914,7 @@ fn handle_vise_menu_command(companion: &ViceCityCompanion, payload: &str) {
     };
 
     if command == "menu_open" {
+        // Latch only if the menu opened for the companion currently in focus.
         let mut state = companion
             .focus_menu
             .lock()
@@ -1948,6 +1953,7 @@ fn handle_vise_menu_command(companion: &ViceCityCompanion, payload: &str) {
         return;
     }
 
+    // Convert the Luau menu name into a typed, individual-companion request.
     let command = match command {
         "follow" => TargetedCommand::Follow,
         "stay" => TargetedCommand::Stay,
@@ -2253,10 +2259,6 @@ impl ViceCityCompanion {
 
         let mut state = self.focus_menu.lock().unwrap_or_else(|e| e.into_inner());
 
-        if wheel_open {
-            state.menu_target = None;
-        }
-
         let latched_target = state
             .menu_target
             .filter(|target| runtime.dogs.iter().any(|dog| dog.entity == *target));
@@ -2265,11 +2267,9 @@ impl ViceCityCompanion {
             state.menu_target = None;
         }
 
-        let target = if wheel_open {
-            None
-        } else {
-            native_target.or(latched_target)
-        };
+        // The open menu target takes priority over proximity changes, so a
+        // nearby companion cannot steal the command while the list is open.
+        let target = latched_target.or(native_target);
 
         let changed = target != state.target;
         let heartbeat_due =
@@ -2346,6 +2346,8 @@ impl ViceCityCompanion {
         frame: u32,
         runtime: &Runtime,
     ) {
+        // The VISE callback queues the selection; execute it once on the
+        // companion tick, where native command tasks are processed.
         let request = self
             .pending_targeted_command
             .lock()
@@ -2382,6 +2384,16 @@ impl ViceCityCompanion {
             return;
         };
 
+        let label = match request.command {
+            TargetedCommand::Follow => "follow",
+            TargetedCommand::Stay => "stay",
+            TargetedCommand::Sit => "sit",
+            TargetedCommand::LieDown => "lie down",
+            TargetedCommand::Sniff => "sniff",
+            TargetedCommand::Dig => "dig",
+        };
+        let dog_label = dog_variant_display(runtime.dogs[slot].variant);
+
         match request.command {
             TargetedCommand::Follow => self.command_follow(natives, request.entity, slot),
             TargetedCommand::Stay => self.command_stay(natives, request.entity),
@@ -2402,6 +2414,10 @@ impl ViceCityCompanion {
                 self.command_scenario(natives, request.entity, SCENARIO_DOG_DIG, "dig", frame)
             }
         }
+
+        // Confirm both the selected action and the companion receiving it.
+        self.host
+            .toast(&format!("Sent {label} to your {dog_label}."), 2200);
     }
 
     fn delete_companion_entity(

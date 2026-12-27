@@ -2,6 +2,21 @@
 
 All notable changes to Vice City Companion are documented here.
 
+## [0.3.5] - 2026-12-26
+
+### Fixed
+- Keep individual command selections bound to the companion that opened the menu.
+- Prevent proximity-focus changes from redirecting an open menu's command.
+- Retain the selected companion context until its queued command is consumed.
+
+### Added
+- Show a confirmation toast naming the action and companion variant.
+- Keep low-volume diagnostics for selected menu rows and command dispatch targets.
+
+### Documentation
+- Clarify the difference between individual companion commands and pack-wide controls.
+
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

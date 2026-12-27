@@ -8,6 +8,7 @@ A persistent canine companion mod for GTA VI, built for PengVIn.
 - Choose from 18 breeds and 46 model variants.
 - Persist the selected dog model between sessions.
 - Command the pack to follow, stay, sit, rest, sniff, and dig.
+- Issue commands to one companion through its individual interaction prompt.
 - Manage the roster and dismiss individual companions.
 - Use a radial menu for companion and pack management.
 
@@ -26,6 +27,12 @@ A persistent canine companion mod for GTA VI, built for PengVIn.
 | F10 | Stay |
 
 The radial menu is a toggle: activate it once to open, then activate it again to close.
+
+## Individual companion commands
+
+When the `COMMAND COMPANION` prompt appears for a nearby dog, activate it to open the individual command list. Follow, Stay, Sit, Lie Down, Sniff, and Dig are sent to the companion captured when that list opens. Its target remains fixed while the list is open, even if proximity focus moves to another nearby dog.
+
+The F9/F10 shortcuts and radial command wheel remain pack-wide controls.
 
 ## Building
 

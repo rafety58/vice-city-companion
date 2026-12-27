@@ -406,6 +406,7 @@ function ListMenu.update(): (string?, number?)
         highlight = (highlight + 1) % row_count
         sync_in = QUIET_AFTER_PRESS
     end
+
     local event: string? = nil
     local row = highlight + 1
     if pressed[ACCEPT] then

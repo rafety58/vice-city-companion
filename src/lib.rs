@@ -1512,6 +1512,13 @@ impl NativeMod for ViceCityCompanion {
             return 0;
         }
 
+        let command_menu_open = self
+            .focus_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .menu_target
+            .is_some();
+
         let mut wheel = self.wheel.lock().unwrap_or_else(|e| e.into_inner());
 
         // Track button edges even while the wheel is closed. This prevents
@@ -1526,6 +1533,14 @@ impl NativeMod for ViceCityCompanion {
         wheel.confirm_down = confirm_held;
 
         if !wheel.open && !wheel.cancelled_until_release {
+            if command_menu_open {
+                // Command Companion uses D-pad navigation only.
+                // Preserve D-pad and A/B buttons; suppress both analog sticks.
+                pad.left_x = 0.0;
+                pad.left_y = 0.0;
+                pad.right_x = 0.0;
+                pad.right_y = 0.0;
+            }
             return 0;
         }
 

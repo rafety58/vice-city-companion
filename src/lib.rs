@@ -584,6 +584,10 @@ const DOES_ENTITY_EXIST: u64 = 0xD1F0E9882BD42914;
 // GTA VI signature: Ped (two slots), BOOL p1 (third slot).
 // The native database does not specify p1 semantics; probe both values.
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE;
+const GET_LAST_DRIVEN_VEHICLE: u64 = 0x4696A1E656B0C1F5;
+const GET_CLOSEST_VEHICLE: u64 = 0xC9BAE7E4AD0BA2FC;
+const IS_VEHICLE_STOPPED: u64 = 0x8CECADBE873CCEE5;
+const IS_VEHICLE_SEAT_FREE: u64 = 0x355B131B1FAD3E4E;
 const ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F86920946442C7;
 const DETACH_ENTITY: u64 = 0x4071352C9B321629;
 const GET_ENTITY_ATTACHED_TO: u64 = 0x75A99B7EA928EC77;
@@ -2337,6 +2341,78 @@ impl ViceCityCompanion {
             .then_some(position)
     }
 
+    fn ride_vehicle_is_suitable(
+        natives: &pengvin_mod::hooks::Natives,
+        vehicle: EntityRef,
+        player_position: [f32; 3],
+        max_distance: f32,
+    ) -> bool {
+        if vehicle.0 | vehicle.1 == 0 {
+            return false;
+        }
+
+        let exists = unsafe { natives.call::<1>(DOES_ENTITY_EXIST, &[vehicle.0, vehicle.1]) };
+        if !exists.is_some_and(|result| result[0] != 0) {
+            return false;
+        }
+
+        let stopped = unsafe { natives.call::<1>(IS_VEHICLE_STOPPED, &[vehicle.0, vehicle.1]) };
+        if !stopped.is_some_and(|result| result[0] != 0) {
+            return false;
+        }
+
+        // -1 is the driver's seat. Do not attach to a vehicle someone is driving.
+        let driver_seat_free =
+            unsafe { natives.call::<1>(IS_VEHICLE_SEAT_FREE, &[vehicle.0, vehicle.1, u64::MAX]) };
+        if !driver_seat_free.is_some_and(|result| result[0] != 0) {
+            return false;
+        }
+
+        let Some(position) = Self::entity_position(natives, vehicle) else {
+            return false;
+        };
+
+        let dx = position[0] - player_position[0];
+        let dy = position[1] - player_position[1];
+        let dz = position[2] - player_position[2];
+        let distance_squared = dx * dx + dy * dy + dz * dz;
+
+        distance_squared.is_finite() && distance_squared <= max_distance * max_distance
+    }
+
+    fn select_ride_vehicle(
+        natives: &pengvin_mod::hooks::Natives,
+        player: EntityRef,
+    ) -> Option<(EntityRef, &'static str)> {
+        let player_position = Self::entity_position(natives, player)?;
+
+        // Prefer the player's last-driven vehicle when nearby and suitable.
+        let last_driven = unsafe { natives.call::<2>(GET_LAST_DRIVEN_VEHICLE, &[]) };
+
+        if let Some(vehicle) = last_driven {
+            let candidate = (vehicle[0], vehicle[1]);
+            if Self::ride_vehicle_is_suitable(natives, candidate, player_position, 30.0) {
+                return Some((candidate, "last_driven"));
+            }
+        }
+
+        // Otherwise search a short radius around the player for a parked car.
+        // Vector3 is packed into two native argument cells.
+        let closest_args = [
+            pack_floats(player_position[0], player_position[1]),
+            pack_floats(player_position[2], 0.0),
+            15.0f32.to_bits() as u64,
+            0,  // Any vehicle model.
+            70, // Vehicle search flags.
+        ];
+
+        let closest = unsafe { natives.call::<2>(GET_CLOSEST_VEHICLE, &closest_args) }?;
+
+        let candidate = (closest[0], closest[1]);
+        Self::ride_vehicle_is_suitable(natives, candidate, player_position, 15.0)
+            .then_some((candidate, "nearest_parked"))
+    }
+
     fn nearest_companion(
         natives: &pengvin_mod::hooks::Natives,
         runtime: &Runtime,
@@ -2655,61 +2731,27 @@ impl ViceCityCompanion {
 
         let player_ref = (player[0], player[1]);
 
-        let vehicle_p1_false = unsafe {
-            natives.call::<2>(
-                GET_VEHICLE_PED_IS_USING,
-                &vehicle_ped_is_using_args(player_ref, false),
-            )
-        };
-
-        let vehicle_p1_true = unsafe {
-            natives.call::<2>(
-                GET_VEHICLE_PED_IS_USING,
-                &vehicle_ped_is_using_args(player_ref, true),
-            )
+        let Some((vehicle_ref, selection)) = Self::select_ride_vehicle(natives, player_ref) else {
+            self.host.toast(
+                "No suitable parked vehicle found nearby. Move closer to an empty parked car.",
+                3500,
+            );
+            self.host.log(
+                LogLevel::Info,
+                "Ride cancelled: no nearby stopped vehicle with an empty driver seat was found.",
+            );
+            return;
         };
 
         self.host.log(
             LogLevel::Info,
             &format!(
-                "Ride vehicle-query diagnostic: p1=false={:?}, p1=true={:?}.",
-                vehicle_p1_false, vehicle_p1_true,
+                "Ride vehicle selected using {} lookup: {:?}",
+                selection, vehicle_ref
             ),
         );
 
-        let vehicle_ref = match (vehicle_p1_false, vehicle_p1_true) {
-            (Some(a), Some(b)) if a == b && a != [0, 0] => a,
-            (Some(a), Some(b)) if a != [0, 0] && b == [0, 0] => a,
-            (Some(a), Some(b)) if a == [0, 0] && b != [0, 0] => b,
-            (Some(a), None) if a != [0, 0] => a,
-            (None, Some(b)) if b != [0, 0] => b,
-
-            (Some([0, 0]), Some([0, 0])) => {
-                self.host
-                    .toast("Get into a vehicle before asking your dog to ride.", 3000);
-                return;
-            }
-
-            (Some(a), Some(b)) if a != [0, 0] && b != [0, 0] && a != b => {
-                self.host.log(
-                    LogLevel::Info,
-                    "Ride cancelled: the two vehicle-query flags returned different vehicles.",
-                );
-                self.host.toast(
-                    "Could not reliably identify your vehicle. Ride cancelled.",
-                    3500,
-                );
-                return;
-            }
-
-            _ => {
-                self.host
-                    .toast("Could not reliably determine your current vehicle.", 3000);
-                return;
-            }
-        };
-
-        let vehicle = (vehicle_ref[0], vehicle_ref[1]);
+        let vehicle = (vehicle_ref.0, vehicle_ref.1);
 
         let vehicle_exists =
             unsafe { natives.call::<1>(DOES_ENTITY_EXIST, &[vehicle.0, vehicle.1]) };

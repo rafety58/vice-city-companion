@@ -594,7 +594,7 @@ const GET_ENTITY_ATTACHED_TO: u64 = 0x75A99B7EA928EC77;
 
 // Initial root-relative rear-seat placement. These are calibration values.
 const RIDE_OFFSET_REAR: f32 = -0.65;
-const RIDE_OFFSET_HEIGHT: f32 = 0.25;
+const RIDE_OFFSET_HEIGHT: f32 = 0.40;
 
 // GTA VI deletion natives, corroborated by Kerosene's SDK.
 const DELETE_PED: u64 = 0x066C9A3A33F10EBF;

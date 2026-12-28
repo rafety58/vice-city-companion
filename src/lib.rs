@@ -2409,7 +2409,7 @@ impl ViceCityCompanion {
             .unwrap_or(true);
 
         let ride_active = runtime.ride.is_some();
-        let ride_menu_blocked = ride_active && player_in_vehicle;
+        let ride_menu_blocked = player_in_vehicle;
 
         // Select the nearest registered companion instead of relying on
         // GTA's transient interactive-focus state.

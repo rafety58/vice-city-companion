@@ -1,5 +1,5 @@
 name = "Vice City Companion"
-version = "0.4.0"
+version = "0.5.4-dev.4"
 author = "Katie"
 description = "A persistent canine companion for GTA VI."
 library = "libvice_city_companion.so"

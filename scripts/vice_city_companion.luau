@@ -14,6 +14,8 @@ local menu_page: string? = nil
 local prompt: any = nil
 local last_logged_focus: string? = nil
 local tick_logged = false
+local ride_menu_blocked = false
+local ride_command_pending = false
 
 local function valid_hex(value: any): boolean
     return type(value) == "string"
@@ -63,7 +65,7 @@ local function open_main(): boolean
 end
 
 local function open_more(): boolean
-    local ok, why = ListMenu.open({ "Sniff", "Dig", "Back" })
+    local ok, why = ListMenu.open({ "Ride / Get out", "Sniff", "Dig", "Back" })
     if not ok then
         vise.log("Vice City Companion: More menu failed: " .. tostring(why))
         return false
@@ -86,7 +88,12 @@ local function finish_menu()
     end
 
     if prompt ~= nil then
-        prompt:set_enabled(current_hex ~= nil and current_hex == old_target)
+        prompt:set_enabled(
+            not ride_menu_blocked
+                and not ride_command_pending
+                and current_hex ~= nil
+                and current_hex == old_target
+        )
     end
 end
 
@@ -98,6 +105,12 @@ local function dispatch(command: string)
         finish_menu()
         return
     end
+    if command == "ride" then
+        -- Keep the prompt hidden until Rust confirms the resulting ride state.
+        ride_command_pending = true
+        prompt:set_enabled(false)
+    end
+
     emit(command, target)
     finish_menu()
 end
@@ -109,7 +122,14 @@ local function apply_focus(next_hex: string?)
         return
     end
 
+    if ride_menu_blocked or ride_command_pending then
+        current_hex = nil
+        prompt:set_enabled(false)
+        return
+    end
+
     if next_hex == current_hex then
+        prompt:set_enabled(current_hex ~= nil)
         return
     end
 
@@ -162,6 +182,27 @@ local focus_listener = vise.events.on(FOCUS_EVENT, function(payload: any)
         vise.log("[VCC-DIAG] focus event had non-table payload")
         return
     end
+    -- Rust reports this state when a rider is attached/detached or
+    -- when the player enters/leaves a vehicle. Close any existing list
+    -- immediately while the rider and player are both in a vehicle.
+    local blocked = payload.ride_menu_blocked
+    if type(blocked) == "boolean" then
+        ride_menu_blocked = blocked
+        ride_command_pending = false
+
+        if blocked then
+            pending_hex = nil
+            focus_pending = true
+            if menu_target ~= nil then
+                finish_menu()
+            else
+                current_hex = nil
+                prompt:set_enabled(false)
+            end
+            return
+        end
+    end
+
     local entity = payload.entity
     if entity ~= last_logged_focus then
         vise.log("[VCC-DIAG] focus event entity=" .. tostring(entity))
@@ -212,10 +253,12 @@ local function handle_list(event: string?, row: number?)
             end
         elseif event == "picked" then
             if row == 1 then
-                dispatch("sniff")
+                dispatch("ride")
             elseif row == 2 then
+                dispatch("sniff")
+            elseif row == 3 then
                 dispatch("dig")
-            elseif row == 3 and not open_main() then
+            elseif row == 4 and not open_main() then
                 finish_menu()
             end
         end

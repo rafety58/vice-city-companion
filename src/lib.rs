@@ -157,7 +157,7 @@ unsafe extern "C" fn vise_plugin_init(host_ptr: *const c_void, info_ptr: *mut c_
             abi_major: 1,
             abi_minor: 3,
             name: vise_string_view("Vice City Companion"),
-            version: vise_string_view("0.3.4"),
+            version: vise_string_view("0.5.4-dev.4"),
             author: vise_string_view("Katie"),
         };
 
@@ -569,6 +569,8 @@ fn pack_page_count(count: usize) -> usize {
 // Native hashes.
 const PLAYER_PED_ID: u64 = 0x6471F11FF69D8A77;
 const GET_ENTITY_COORDS: u64 = 0x6C660BB25792A0F9;
+const FREEZE_ENTITY_POSITION: u64 = 0x294E68AB82610485;
+const SET_ENTITY_HAS_GRAVITY: u64 = 0x5EF7C058F31248D7;
 const GET_ENTITY_HEADING: u64 = 0x91D0AAF83DCF226A;
 
 const REQUEST_MODEL: u64 = 0x9DB903CF05D701C5;
@@ -577,6 +579,18 @@ const IS_MODEL_A_PED: u64 = 0x292E82253C0F6216;
 const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742B065B5269106;
 
 const DOES_ENTITY_EXIST: u64 = 0xD1F0E9882BD42914;
+
+// Vehicle attachment natives, GTA VI build 1.0.2.1.
+// GTA VI signature: Ped (two slots), BOOL p1 (third slot).
+// The native database does not specify p1 semantics; probe both values.
+const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D157829F6B52FE;
+const ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F86920946442C7;
+const DETACH_ENTITY: u64 = 0x4071352C9B321629;
+const GET_ENTITY_ATTACHED_TO: u64 = 0x75A99B7EA928EC77;
+
+// Initial root-relative rear-seat placement. These are calibration values.
+const RIDE_OFFSET_REAR: f32 = -0.65;
+const RIDE_OFFSET_HEIGHT: f32 = 0.25;
 
 // GTA VI deletion natives, corroborated by Kerosene's SDK.
 const DELETE_PED: u64 = 0x066C9A3A33F10EBF;
@@ -634,6 +648,11 @@ const IS_PED_USING_ANY_SCENARIO: u64 = 0x7F07AEBCA854B5CF;
 const IS_PED_ACTIVE_IN_SCENARIO: u64 = 0x7D37D33C55ECA06B;
 const PED_HAS_USE_SCENARIO_TASK: u64 = 0x37863328D6A1C331;
 const SET_PED_KEEP_TASK: u64 = 0xF043FD1068E2C789;
+const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26A0FB82422FB7;
+const GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xE84E1C71BD022F0F;
+const SET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x7D62226D37F58B53;
+const SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xAE786617524C0DF9;
+const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268240B607556B2;
 
 const MAX_MODEL_FRAMES: u32 = 600;
 const MAX_CREATE_FRAMES: u32 = 300;
@@ -663,9 +682,17 @@ struct DogCompanion {
     variant: usize,
 }
 
+#[derive(Clone, Copy)]
+struct RideState {
+    dog: EntityRef,
+    vehicle: EntityRef,
+    last_status_log_frame: u32,
+}
+
 struct Runtime {
     phase: SpawnPhase,
     dogs: Vec<DogCompanion>,
+    ride: Option<RideState>,
 }
 
 impl Runtime {
@@ -673,6 +700,7 @@ impl Runtime {
         Self {
             phase: SpawnPhase::Idle,
             dogs: Vec::with_capacity(MAX_COMPANIONS),
+            ride: None,
         }
     }
 }
@@ -752,6 +780,8 @@ struct FocusInteractionMenuState {
     target: Option<EntityRef>,
     // Companion captured when its Command Companion list was opened.
     menu_target: Option<EntityRef>,
+    ride_active: bool,
+    ride_menu_blocked: bool,
     last_sent_frame: u32,
 }
 
@@ -760,6 +790,8 @@ impl FocusInteractionMenuState {
         Self {
             target: None,
             menu_target: None,
+            ride_active: false,
+            ride_menu_blocked: false,
             last_sent_frame: 0,
         }
     }
@@ -775,6 +807,7 @@ enum TargetedCommand {
     LieDown,
     Sniff,
     Dig,
+    Ride,
 }
 
 #[derive(Clone, Copy)]
@@ -1221,13 +1254,13 @@ impl NativeMod for ViceCityCompanion {
 
         // Forget entities removed by the game, missions, or other mods.
         runtime.dogs.retain(|dog| {
-            let exists = unsafe {
-                natives
-                    .call::<1>(DOES_ENTITY_EXIST, &[dog.entity.0, dog.entity.1])
-                    .is_some_and(|result| result[0] != 0)
-            };
+            let exists =
+                unsafe { natives.call::<1>(DOES_ENTITY_EXIST, &[dog.entity.0, dog.entity.1]) };
 
-            if !exists {
+            // A failed lookup is not proof that the entity was deleted.
+            let keep = exists.map_or(true, |result| result[0] != 0);
+
+            if !keep {
                 self.host.log(
                     LogLevel::Info,
                     &format!(
@@ -1237,8 +1270,20 @@ impl NativeMod for ViceCityCompanion {
                 );
             }
 
-            exists
+            keep
         });
+
+        // A removed dog no longer needs ride cleanup; its entity is gone.
+        if runtime
+            .ride
+            .is_some_and(|ride| !runtime.dogs.iter().any(|dog| dog.entity == ride.dog))
+        {
+            self.host.log(
+                LogLevel::Info,
+                "Ride state cleared because its companion no longer exists in the pack.",
+            );
+            runtime.ride = None;
+        }
 
         // Stop the scenario scanner if its target has left the pack.
         let scanner_target = self
@@ -1272,7 +1317,18 @@ impl NativeMod for ViceCityCompanion {
             if let Some(index) = runtime.dogs.iter().position(|dog| dog.entity == target) {
                 let dog = runtime.dogs[index];
 
-                if self.delete_companion_entity(&natives, dog.entity) {
+                let detached = if runtime.ride.is_some_and(|ride| ride.dog == dog.entity) {
+                    self.detach_active_ride(&natives, &mut runtime.ride, "companion dismissed")
+                } else {
+                    true
+                };
+
+                if !detached {
+                    self.host.toast(
+                        "Could not dismiss the dog because it is still attached to the vehicle.",
+                        3500,
+                    );
+                } else if self.delete_companion_entity(&natives, dog.entity) {
                     runtime.dogs.remove(index);
 
                     self.host.toast(
@@ -1297,7 +1353,8 @@ impl NativeMod for ViceCityCompanion {
             }
         }
 
-        self.tick_targeted_menu_command(&natives, frame, &runtime);
+        self.tick_targeted_menu_command(&natives, frame, &mut runtime);
+        self.tick_active_ride(&natives, &mut runtime, frame);
 
         // Commands are broadcast to every current companion.
         let dig_requested = self.dig_requested.swap(false, Ordering::AcqRel);
@@ -1323,6 +1380,10 @@ impl NativeMod for ViceCityCompanion {
             None
         };
 
+        if command.is_some() && runtime.ride.is_some() {
+            self.detach_active_ride(&natives, &mut runtime.ride, "pack command");
+        }
+
         if let Some(command) = command {
             let count = runtime.dogs.len();
 
@@ -1331,6 +1392,14 @@ impl NativeMod for ViceCityCompanion {
                     .toast("Call a dog before issuing pack commands.", 2500);
             } else {
                 for (slot, dog) in runtime.dogs.iter().copied().enumerate() {
+                    if runtime.ride.is_some_and(|ride| ride.dog == dog.entity) {
+                        self.host.log(
+                            LogLevel::Info,
+                            "Skipped a pack command because the riding dog could not be detached.",
+                        );
+                        continue;
+                    }
+
                     match command {
                         0 => self.command_scenario(
                             &natives,
@@ -1825,6 +1894,23 @@ impl NativeMod for ViceCityCompanion {
 
     fn shutdown(&self) {
         {
+            let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+
+            if runtime.ride.is_some() {
+                let natives = self.host.natives();
+
+                if natives.on_script_thread() {
+                    self.detach_active_ride(&natives, &mut runtime.ride, "plugin shutdown");
+                } else {
+                    self.host.log(
+                        LogLevel::Info,
+                        "Shutdown: a companion may still be attached to a vehicle. Native detachment was skipped because shutdown is not on the title script thread; use Ride / Get out before unloading when possible.",
+                    );
+                }
+            }
+        }
+
+        {
             let _callback_guard = VISE_CALLBACK_GUARD
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1970,6 +2056,7 @@ fn handle_vise_menu_command(companion: &ViceCityCompanion, payload: &str) {
 
     // Convert the Luau menu name into a typed, individual-companion request.
     let command = match command {
+        "ride" => TargetedCommand::Ride,
         "follow" => TargetedCommand::Follow,
         "stay" => TargetedCommand::Stay,
         "sit" => TargetedCommand::Sit,
@@ -2000,6 +2087,36 @@ fn handle_vise_menu_command(companion: &ViceCityCompanion, payload: &str) {
 
 fn pack_floats(a: f32, b: f32) -> u64 {
     u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32)
+}
+
+// ATTACH_ENTITY_TO_ENTITY GTA VI argument cells:
+// child Entity[2], parent Entity[2], bone i32, offset Vec3[2],
+// rotation Vec3[2], four bools, vertexIndex i32.
+// Kerosene's generic entity attachment path uses isPed=false.
+fn ride_attachment_args(dog: EntityRef, vehicle: EntityRef) -> [u64; 14] {
+    [
+        dog.0,
+        dog.1,
+        vehicle.0,
+        vehicle.1,
+        0, // Root bone index, matching Kerosene.
+        pack_floats(0.0, RIDE_OFFSET_REAR),
+        pack_floats(RIDE_OFFSET_HEIGHT, 0.0),
+        pack_floats(0.0, 0.0),
+        pack_floats(0.0, 0.0),
+        0, // p9
+        0, // useSoftPinning
+        0, // collision
+        0, // isPed: Kerosene's generic entity attachment path
+        2, // vertexIndex, matching Kerosene
+    ]
+}
+
+// GTA VI GET_VEHICLE_PED_IS_USING argument layout.
+// EntityRef occupies two slots; p1 is the third Boolean slot.
+// Both values are probed and the successful choice is retained.
+fn vehicle_ped_is_using_args(ped: EntityRef, p1: bool) -> [u64; 3] {
+    [ped.0, ped.1, u64::from(p1)]
 }
 
 fn read_u64(host: Host, address: usize) -> Option<u64> {
@@ -2263,9 +2380,40 @@ impl ViceCityCompanion {
     ) {
         let wheel_open = self.wheel.lock().unwrap_or_else(|e| e.into_inner()).open;
 
+        // Reuse the vehicle query already used by Ride. If the player or
+        // vehicle query is unavailable, fail closed while a dog is riding.
+        let player_in_vehicle = unsafe { natives.call::<2>(PLAYER_PED_ID, &[]) }
+            .filter(|player| (player[0] | player[1]) != 0)
+            .and_then(|player| {
+                let player_ref = (player[0], player[1]);
+                let using_default = unsafe {
+                    natives.call::<2>(
+                        GET_VEHICLE_PED_IS_USING,
+                        &vehicle_ped_is_using_args(player_ref, false),
+                    )
+                };
+                let using_any = unsafe {
+                    natives.call::<2>(
+                        GET_VEHICLE_PED_IS_USING,
+                        &vehicle_ped_is_using_args(player_ref, true),
+                    )
+                };
+
+                match (using_default, using_any) {
+                    (Some(a), Some(b)) => Some(a != [0, 0] || b != [0, 0]),
+                    (Some(a), None) => Some(a != [0, 0]),
+                    (None, Some(b)) => Some(b != [0, 0]),
+                    (None, None) => None,
+                }
+            })
+            .unwrap_or(true);
+
+        let ride_active = runtime.ride.is_some();
+        let ride_menu_blocked = ride_active && player_in_vehicle;
+
         // Select the nearest registered companion instead of relying on
         // GTA's transient interactive-focus state.
-        let proximity_target = if wheel_open {
+        let proximity_target = if wheel_open || ride_menu_blocked {
             None
         } else {
             Self::nearest_companion(natives, runtime)
@@ -2284,17 +2432,25 @@ impl ViceCityCompanion {
 
         // The open menu target takes priority over proximity changes, so a
         // nearby companion cannot steal the command while the list is open.
-        let target = latched_target.or(native_target);
+        let target = if ride_menu_blocked {
+            None
+        } else {
+            latched_target.or(native_target)
+        };
 
         let changed = target != state.target;
         let heartbeat_due =
             frame.wrapping_sub(state.last_sent_frame) >= FOCUS_EVENT_HEARTBEAT_FRAMES;
+        let ride_state_changed =
+            ride_active != state.ride_active || ride_menu_blocked != state.ride_menu_blocked;
 
         let mut event_result = None;
 
-        if changed || heartbeat_due {
+        if changed || heartbeat_due || ride_state_changed {
             let payload = serde_json::json!({
                 "entity": target.map(entity_ref_hex).unwrap_or_default(),
+                "ride_active": ride_active,
+                "ride_menu_blocked": ride_menu_blocked,
             })
             .to_string();
 
@@ -2326,6 +2482,8 @@ impl ViceCityCompanion {
 
             if emitted {
                 state.target = target;
+                state.ride_active = ride_active;
+                state.ride_menu_blocked = ride_menu_blocked;
                 state.last_sent_frame = frame;
             }
         }
@@ -2341,14 +2499,18 @@ impl ViceCityCompanion {
             self.host.log(
                 LogLevel::Info,
                 &format!(
-                    "VCC-DIAG proximity frame={} wheel_open={} dogs={} nearest_target={} companion_target={} changed={} heartbeat={} event_emit={:?}",
+                    "VCC-DIAG proximity frame={} wheel_open={} ride_active={} player_in_vehicle={} ride_menu_blocked={} dogs={} nearest_target={} companion_target={} changed={} heartbeat={} ride_state_changed={} event_emit={:?}",
                     frame,
                     wheel_open,
+                    ride_active,
+                    player_in_vehicle,
+                    ride_menu_blocked,
                     runtime.dogs.len(),
                     proximity_target_text,
                     companion_target_text,
                     changed,
                     heartbeat_due,
+                    ride_state_changed,
                     event_result,
                 ),
             );
@@ -2359,7 +2521,7 @@ impl ViceCityCompanion {
         &self,
         natives: &pengvin_mod::hooks::Natives,
         frame: u32,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
     ) {
         // The VISE callback queues the selection; execute it once on the
         // companion tick, where native command tasks are processed.
@@ -2399,7 +2561,21 @@ impl ViceCityCompanion {
             return;
         };
 
+        // A normal behavior command supersedes the sit-and-ride state.
+        if !matches!(request.command, TargetedCommand::Ride)
+            && runtime.ride.is_some_and(|ride| ride.dog == request.entity)
+        {
+            if !self.detach_active_ride(natives, &mut runtime.ride, "targeted companion command") {
+                self.host.toast(
+                    "Could not detach your companion; that command was not issued.",
+                    3000,
+                );
+                return;
+            }
+        }
+
         let label = match request.command {
+            TargetedCommand::Ride => "ride",
             TargetedCommand::Follow => "follow",
             TargetedCommand::Stay => "stay",
             TargetedCommand::Sit => "sit",
@@ -2426,13 +2602,516 @@ impl ViceCityCompanion {
                 self.command_scenario(natives, request.entity, SCENARIO_DOG_SNIFF, "sniff", frame)
             }
             TargetedCommand::Dig => {
-                self.command_scenario(natives, request.entity, SCENARIO_DOG_DIG, "dig", frame)
+                self.command_scenario(natives, request.entity, SCENARIO_DOG_DIG, "dig", frame);
+            }
+            TargetedCommand::Ride => {
+                self.command_ride(natives, request.entity, frame, runtime);
             }
         }
 
-        // Confirm both the selected action and the companion receiving it.
-        self.host
-            .toast(&format!("Sent {label} to your {dog_label}."), 2200);
+        // Ride reports its own result because it can fail at several stages.
+        if !matches!(request.command, TargetedCommand::Ride) {
+            self.host
+                .toast(&format!("Sent {label} to your {dog_label}."), 2200);
+        }
+    }
+
+    fn command_ride(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        dog: EntityRef,
+        frame: u32,
+        runtime: &mut Runtime,
+    ) {
+        // One companion may ride at a time. Selecting the current rider toggles
+        // it off; selecting another dog first detaches the previous rider.
+        if let Some(active) = runtime.ride {
+            let same_dog = active.dog == dog;
+
+            if !self.detach_active_ride(natives, &mut runtime.ride, "Ride / Get out command") {
+                self.host
+                    .toast("Could not detach the current riding companion.", 3000);
+                return;
+            }
+
+            if same_dog {
+                self.host
+                    .toast("Your companion is out of the vehicle.", 2200);
+                return;
+            }
+        }
+
+        let Some(player) = (unsafe { natives.call::<2>(PLAYER_PED_ID, &[]) }) else {
+            self.host
+                .toast("Could not find the player character.", 2500);
+            return;
+        };
+
+        if player[0] | player[1] == 0 {
+            self.host
+                .toast("The player character is unavailable.", 2500);
+            return;
+        }
+
+        let player_ref = (player[0], player[1]);
+
+        let vehicle_p1_false = unsafe {
+            natives.call::<2>(
+                GET_VEHICLE_PED_IS_USING,
+                &vehicle_ped_is_using_args(player_ref, false),
+            )
+        };
+
+        let vehicle_p1_true = unsafe {
+            natives.call::<2>(
+                GET_VEHICLE_PED_IS_USING,
+                &vehicle_ped_is_using_args(player_ref, true),
+            )
+        };
+
+        self.host.log(
+            LogLevel::Info,
+            &format!(
+                "Ride vehicle-query diagnostic: p1=false={:?}, p1=true={:?}.",
+                vehicle_p1_false, vehicle_p1_true,
+            ),
+        );
+
+        let vehicle_ref = match (vehicle_p1_false, vehicle_p1_true) {
+            (Some(a), Some(b)) if a == b && a != [0, 0] => a,
+            (Some(a), Some(b)) if a != [0, 0] && b == [0, 0] => a,
+            (Some(a), Some(b)) if a == [0, 0] && b != [0, 0] => b,
+            (Some(a), None) if a != [0, 0] => a,
+            (None, Some(b)) if b != [0, 0] => b,
+
+            (Some([0, 0]), Some([0, 0])) => {
+                self.host
+                    .toast("Get into a vehicle before asking your dog to ride.", 3000);
+                return;
+            }
+
+            (Some(a), Some(b)) if a != [0, 0] && b != [0, 0] && a != b => {
+                self.host.log(
+                    LogLevel::Info,
+                    "Ride cancelled: the two vehicle-query flags returned different vehicles.",
+                );
+                self.host.toast(
+                    "Could not reliably identify your vehicle. Ride cancelled.",
+                    3500,
+                );
+                return;
+            }
+
+            _ => {
+                self.host
+                    .toast("Could not reliably determine your current vehicle.", 3000);
+                return;
+            }
+        };
+
+        let vehicle = (vehicle_ref[0], vehicle_ref[1]);
+
+        let vehicle_exists =
+            unsafe { natives.call::<1>(DOES_ENTITY_EXIST, &[vehicle.0, vehicle.1]) };
+
+        if !vehicle_exists.is_some_and(|result| result[0] != 0) {
+            self.host
+                .toast("The current vehicle could not be verified.", 3000);
+            self.host.log(
+                LogLevel::Info,
+                "Ride: current vehicle failed the entity-existence check.",
+            );
+            return;
+        }
+
+        // Stop existing follow/ambient tasks without starting a new
+        // scenario task that could compete with the vehicle attachment.
+        let clear_tasks_called =
+            unsafe { natives.call_void(CLEAR_PED_TASKS, &[dog.0, dog.1, 1, 0]) };
+
+        // Match Kerosene's native-attachment setup: keep gravity enabled
+        // and ensure the entity is not frozen before attaching it.
+        let gravity_called =
+            unsafe { natives.call_void(SET_ENTITY_HAS_GRAVITY, &[dog.0, dog.1, 1]) };
+
+        let unfreeze_called =
+            unsafe { natives.call_void(FREEZE_ENTITY_POSITION, &[dog.0, dog.1, 0]) };
+
+        self.host.log(
+            LogLevel::Info,
+            &format!(
+                "Ride pre-attachment setup: clear_tasks={}, gravity={}, unfreeze={}.",
+                clear_tasks_called, gravity_called, unfreeze_called,
+            ),
+        );
+
+        let args = ride_attachment_args(dog, vehicle);
+        let attach_called = unsafe { natives.call_void(ATTACH_ENTITY_TO_ENTITY, &args) };
+
+        if !attach_called {
+            self.host
+                .toast("The vehicle attachment native could not be called.", 3000);
+            self.host.log(
+                LogLevel::Info,
+                "Ride: ATTACH_ENTITY_TO_ENTITY invocation failed.",
+            );
+            return;
+        }
+
+        // Suppress non-temporary AI events only while this companion rides.
+        let event_blocking_called =
+            unsafe { natives.call_void(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[dog.0, dog.1, 1]) };
+        self.host.log(
+            LogLevel::Info,
+            &format!(
+                "Ride event blocking enable request: native_called={}.",
+                event_blocking_called,
+            ),
+        );
+
+        let attached_to = unsafe { natives.call::<2>(GET_ENTITY_ATTACHED_TO, &[dog.0, dog.1]) };
+
+        match attached_to {
+            Some(parent) if parent == [vehicle.0, vehicle.1] => {
+                runtime.ride = Some(RideState {
+                    dog,
+                    vehicle,
+                    last_status_log_frame: frame,
+                });
+
+                self.host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "Ride attachment verified: dog=0x{:016X}:0x{:016X}, vehicle=0x{:016X}:0x{:016X}, offset=(0.00, {:.2}, {:.2}).",
+                        dog.0,
+                        dog.1,
+                        vehicle.0,
+                        vehicle.1,
+                        RIDE_OFFSET_REAR,
+                        RIDE_OFFSET_HEIGHT,
+                    ),
+                );
+                self.host
+                    .toast("Your dog is attached to the vehicle.", 2500);
+            }
+            None => {
+                // The attach call was dispatched but parent verification was
+                // unavailable. Track it conservatively so exit cleanup can
+                // still issue DETACH_ENTITY.
+                runtime.ride = Some(RideState {
+                    dog,
+                    vehicle,
+                    last_status_log_frame: frame,
+                });
+
+                self.host.log(
+                    LogLevel::Info,
+                    "Ride: attachment was dispatched, but GET_ENTITY_ATTACHED_TO returned no result; tracking it for cleanup.",
+                );
+                self.host.toast(
+                    "Ride was requested, but attachment could not be verified. Check the dog before driving.",
+                    4000,
+                );
+            }
+            Some(parent) => {
+                let cleanup_called =
+                    unsafe { natives.call_void(DETACH_ENTITY, &[dog.0, dog.1, 0, 0]) };
+
+                let after_cleanup =
+                    unsafe { natives.call::<2>(GET_ENTITY_ATTACHED_TO, &[dog.0, dog.1]) };
+
+                self.host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "Ride attachment verification failed: expected vehicle 0x{:016X}:0x{:016X}, got 0x{:016X}:0x{:016X}; cleanup_called={}, cleanup_parent={:?}.",
+                        vehicle.0,
+                        vehicle.1,
+                        parent[0],
+                        parent[1],
+                        cleanup_called,
+                        after_cleanup,
+                    ),
+                );
+
+                let attachment_detached = after_cleanup == Some([0, 0]);
+                let event_unblocked = attachment_detached
+                    && unsafe {
+                        natives.call_void(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[dog.0, dog.1, 0])
+                    };
+
+                if attachment_detached && event_unblocked {
+                    self.host.toast(
+                        "The game did not attach your dog to this vehicle; cleanup was verified.",
+                        3500,
+                    );
+                } else {
+                    // Keep state if either attachment cleanup or event restoration
+                    // still needs to be verified on a later script-thread tick.
+                    runtime.ride = Some(RideState {
+                        dog,
+                        vehicle,
+                        last_status_log_frame: frame,
+                    });
+
+                    if attachment_detached {
+                        self.host.log(
+                            LogLevel::Info,
+                            "Ride attachment cleanup succeeded, but event restoration is pending.",
+                        );
+                        self.host.toast(
+                            "Attachment removed; event restoration is being retried.",
+                            3500,
+                        );
+                    } else {
+                        self.host.toast(
+                            "The attachment is unexpected and cleanup is unverified; tracking it for another cleanup attempt.",
+                            4000,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn detach_active_ride(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        active_ride: &mut Option<RideState>,
+        reason: &str,
+    ) -> bool {
+        let Some(ride) = *active_ride else {
+            return true;
+        };
+
+        // If the dog is already gone, there is nothing left to detach.
+        let dog_exists = unsafe { natives.call::<1>(DOES_ENTITY_EXIST, &[ride.dog.0, ride.dog.1]) };
+
+        if dog_exists.is_some_and(|result| result[0] == 0) {
+            *active_ride = None;
+            self.host.log(
+                LogLevel::Info,
+                &format!("Ride state cleared ({reason}): dog entity no longer exists."),
+            );
+            return true;
+        }
+
+        let expected_parent = [ride.vehicle.0, ride.vehicle.1];
+        let parent_before =
+            unsafe { natives.call::<2>(GET_ENTITY_ATTACHED_TO, &[ride.dog.0, ride.dog.1]) };
+
+        if parent_before == Some([0, 0]) {
+            let event_unblocked = unsafe {
+                natives.call_void(
+                    SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &[ride.dog.0, ride.dog.1, 0],
+                )
+            };
+
+            if event_unblocked {
+                *active_ride = None;
+                self.host.log(
+                    LogLevel::Info,
+                    &format!(
+                        "Ride state cleared ({reason}): dog was already detached and event handling was restored."
+                    ),
+                );
+                return true;
+            }
+
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride cleanup ({reason}): dog is detached, but event restoration could not be dispatched; retaining state for retry."
+                ),
+            );
+            return false;
+        }
+
+        if parent_before.is_some_and(|parent| parent != expected_parent) {
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride cleanup ({reason}): dog has an unexpected attachment parent {:?}; attempting detach.",
+                    parent_before,
+                ),
+            );
+        }
+
+        let detach_called =
+            unsafe { natives.call_void(DETACH_ENTITY, &[ride.dog.0, ride.dog.1, 0, 0]) };
+
+        let parent_after =
+            unsafe { natives.call::<2>(GET_ENTITY_ATTACHED_TO, &[ride.dog.0, ride.dog.1]) };
+
+        // Only an explicit null parent proves that the dog is detached.
+        // A different non-null parent means it is still attached elsewhere.
+        let detached = parent_after == Some([0, 0]);
+
+        let event_unblocked = if detached {
+            unsafe {
+                natives.call_void(
+                    SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &[ride.dog.0, ride.dog.1, 0],
+                )
+            }
+        } else {
+            false
+        };
+
+        if detached && event_unblocked {
+            *active_ride = None;
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride detached ({reason}): native_called={}, parent_after={:?}, event_unblocked={}.",
+                    detach_called, parent_after, event_unblocked,
+                ),
+            );
+        } else if detached {
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride detached ({reason}), but event restoration was not dispatched; retaining ride state for retry."
+                ),
+            );
+        } else {
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride detach not yet verified ({reason}): native_called={}, parent_after={:?}; will retain ride state.",
+                    detach_called,
+                    parent_after,
+                ),
+            );
+        }
+
+        detached && event_unblocked
+    }
+
+    fn tick_active_ride(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        runtime: &mut Runtime,
+        frame: u32,
+    ) {
+        let Some(ride) = runtime.ride else {
+            return;
+        };
+
+        let expected_parent = [ride.vehicle.0, ride.vehicle.1];
+        let actual_parent =
+            unsafe { natives.call::<2>(GET_ENTITY_ATTACHED_TO, &[ride.dog.0, ride.dog.1]) };
+
+        if actual_parent == Some([0, 0]) {
+            let event_unblocked = unsafe {
+                natives.call_void(
+                    SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                    &[ride.dog.0, ride.dog.1, 0],
+                )
+            };
+
+            if event_unblocked {
+                runtime.ride = None;
+                self.host.log(
+                    LogLevel::Info,
+                    "Ride attachment lost: no parent remains and event handling was restored. The monitor did not issue a detach.",
+                );
+            } else if frame.wrapping_sub(ride.last_status_log_frame) >= 120 {
+                runtime.ride = Some(RideState {
+                    dog: ride.dog,
+                    vehicle: ride.vehicle,
+                    last_status_log_frame: frame,
+                });
+                self.host.log(
+                    LogLevel::Info,
+                    "Ride attachment is gone, but event restoration could not be dispatched; the monitor will retry.",
+                );
+            }
+
+            return;
+        }
+
+        let status = match actual_parent {
+            Some(parent) if parent == expected_parent => "attached_to_recorded_vehicle",
+            Some(_) => "attached_to_unexpected_parent",
+            None => "parent_query_unavailable",
+        };
+
+        // Observe the attachment at a low frequency while riding.
+        // No player-seat query or automatic detachment is used here.
+        if frame.wrapping_sub(ride.last_status_log_frame) >= 120 {
+            // Sample both entities using the coordinate layout already
+            // used elsewhere in this mod: X/Y in cell 0, Z in cell 1.
+            let dog_coords =
+                unsafe { natives.call::<2>(GET_ENTITY_COORDS, &[ride.dog.0, ride.dog.1, 0]) };
+
+            let vehicle_coords = unsafe {
+                natives.call::<2>(GET_ENTITY_COORDS, &[ride.vehicle.0, ride.vehicle.1, 0])
+            };
+
+            let position_details = match (dog_coords, vehicle_coords) {
+                (Some(dog_raw), Some(vehicle_raw)) => {
+                    let decode = |raw: [u64; 2]| -> [f32; 3] {
+                        [
+                            f32::from_bits(raw[0] as u32),
+                            f32::from_bits((raw[0] >> 32) as u32),
+                            f32::from_bits(raw[1] as u32),
+                        ]
+                    };
+
+                    let dog_pos = decode(dog_raw);
+                    let vehicle_pos = decode(vehicle_raw);
+
+                    let delta = [
+                        dog_pos[0] - vehicle_pos[0],
+                        dog_pos[1] - vehicle_pos[1],
+                        dog_pos[2] - vehicle_pos[2],
+                    ];
+
+                    let separation =
+                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+
+                    format!(
+                        "dog_pos=({:.2},{:.2},{:.2}), vehicle_pos=({:.2},{:.2},{:.2}), delta=({:.2},{:.2},{:.2}), separation={:.2}m",
+                        dog_pos[0],
+                        dog_pos[1],
+                        dog_pos[2],
+                        vehicle_pos[0],
+                        vehicle_pos[1],
+                        vehicle_pos[2],
+                        delta[0],
+                        delta[1],
+                        delta[2],
+                        separation,
+                    )
+                }
+                (dog_result, vehicle_result) => {
+                    format!(
+                        "coordinate_query_unavailable: dog={}, vehicle={}",
+                        dog_result.is_some(),
+                        vehicle_result.is_some(),
+                    )
+                }
+            };
+
+            self.host.log(
+                LogLevel::Info,
+                &format!(
+                    "Ride attachment monitor: status={}, dog=0x{:016X}:0x{:016X}, expected_vehicle=0x{:016X}:0x{:016X}, actual_parent={:?}, {}. No automatic detachment issued.",
+                    status,
+                    ride.dog.0,
+                    ride.dog.1,
+                    ride.vehicle.0,
+                    ride.vehicle.1,
+                    actual_parent,
+                    position_details,
+                ),
+            );
+
+            if let Some(active) = runtime.ride.as_mut() {
+                active.last_status_log_frame = frame;
+            }
+        }
     }
 
     fn delete_companion_entity(
@@ -2504,6 +3183,17 @@ impl ViceCityCompanion {
         label: &str,
         frame: u32,
     ) {
+        self.command_scenario_checked(natives, dog, scenario, label, frame);
+    }
+
+    fn command_scenario_checked(
+        &self,
+        natives: &pengvin_mod::hooks::Natives,
+        dog: EntityRef,
+        scenario: u64,
+        label: &str,
+        frame: u32,
+    ) -> bool {
         // Use Kerosene's clear-then-start scenario flow.
         let keep_ok = unsafe { natives.call_void(SET_PED_KEEP_TASK, &[dog.0, dog.1, 1]) };
         let clear_ok = unsafe { natives.call_void(CLEAR_PED_TASKS, &[dog.0, dog.1, 1, 0]) };
@@ -2536,6 +3226,8 @@ impl ViceCityCompanion {
                 "Scenario {label}: keep_task={keep_ok}, clear_tasks={clear_ok}, native_call={scenario_ok}, hash=0x{scenario:08X}."
             ),
         );
+
+        scenario_ok
     }
 
     fn tick_scenario_probe(&self, natives: &pengvin_mod::hooks::Natives, frame: u32) {
@@ -3256,6 +3948,102 @@ impl ViceCityCompanion {
             return;
         }
 
+        // Use the player's actual relationship group rather than assuming
+        // a hard-coded PLAYER / ally group hash.
+        match unsafe { natives.call::<2>(PLAYER_PED_ID, &[]) } {
+            Some(player) if (player[0] | player[1]) != 0 => {
+                let player_group = unsafe {
+                    natives.call::<1>(GET_PED_RELATIONSHIP_GROUP_HASH, &[player[0], player[1]])
+                };
+
+                match player_group {
+                    Some([raw_group]) if raw_group as u32 != 0 => {
+                        let group_hash = raw_group as u32 as u64;
+
+                        let previous_active = unsafe {
+                            natives.call::<1>(GET_PED_RELATIONSHIP_GROUP_HASH, &[dog_lo, dog_hi])
+                        };
+                        let previous_default = unsafe {
+                            natives.call::<1>(
+                                GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+                                &[dog_lo, dog_hi],
+                            )
+                        };
+
+                        let active_set_called = unsafe {
+                            natives.call_void(
+                                SET_PED_RELATIONSHIP_GROUP_HASH,
+                                &[dog_lo, dog_hi, group_hash],
+                            )
+                        };
+                        let default_set_called = unsafe {
+                            natives.call_void(
+                                SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+                                &[dog_lo, dog_hi, group_hash],
+                            )
+                        };
+
+                        let active_after = unsafe {
+                            natives.call::<1>(GET_PED_RELATIONSHIP_GROUP_HASH, &[dog_lo, dog_hi])
+                        };
+                        let default_after = unsafe {
+                            natives.call::<1>(
+                                GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+                                &[dog_lo, dog_hi],
+                            )
+                        };
+
+                        let active_verified = active_after == Some([group_hash]);
+                        let default_verified = default_after == Some([group_hash]);
+
+                        self.host.log(
+                            LogLevel::Info,
+                            &format!(
+                                "Companion relationship setup: player_group=0x{:08X}, \
+                                 dog_before_active={:?}, dog_before_default={:?}, \
+                                 active_set_called={}, default_set_called={}, \
+                                 dog_after_active={:?}, dog_after_default={:?}, \
+                                 verified_active={}, verified_default={}.",
+                                group_hash as u32,
+                                previous_active,
+                                previous_default,
+                                active_set_called,
+                                default_set_called,
+                                active_after,
+                                default_after,
+                                active_verified,
+                                default_verified,
+                            ),
+                        );
+                    }
+                    Some(_) => {
+                        self.host.log(
+                            LogLevel::Info,
+                            "Companion relationship setup skipped: player's group hash was zero.",
+                        );
+                    }
+                    None => {
+                        self.host.log(
+                            LogLevel::Info,
+                            "Companion relationship setup failed: player's relationship group could not be read.",
+                        );
+                    }
+                }
+            }
+            Some(_) => {
+                self.host.log(
+                    LogLevel::Info,
+                    "Companion relationship setup skipped: player ped handle was empty.",
+                );
+            }
+            None => {
+                self.host.log(
+                    LogLevel::Info,
+                    "Companion relationship setup failed: player ped could not be read.",
+                );
+            }
+        }
+
         runtime.dogs.push(DogCompanion {
             entity: (dog_lo, dog_hi),
             variant,
@@ -3321,5 +4109,43 @@ mod tests {
 
         assert_eq!(next_variant, DOG_VARIANTS.len());
         assert_eq!(dog_model_hash(default_dog_variant()), DOG_MODEL);
+    }
+
+    #[test]
+    fn ride_attachment_arguments_match_the_expected_native_layout() {
+        let dog = (0x1111, 0x2222);
+        let vehicle = (0x3333, 0x4444);
+
+        assert_eq!(
+            ride_attachment_args(dog, vehicle),
+            [
+                0x1111,
+                0x2222,
+                0x3333,
+                0x4444,
+                0,
+                pack_floats(0.0, RIDE_OFFSET_REAR),
+                pack_floats(RIDE_OFFSET_HEIGHT, 0.0),
+                pack_floats(0.0, 0.0),
+                pack_floats(0.0, 0.0),
+                0,
+                0,
+                0,
+                0,
+                2,
+            ],
+        );
+    }
+
+    #[test]
+    fn vehicle_ped_is_using_arguments_preserve_both_p1_values() {
+        let player = (0x1111, 0x2222);
+
+        assert_eq!(
+            vehicle_ped_is_using_args(player, false),
+            [0x1111, 0x2222, 0],
+        );
+
+        assert_eq!(vehicle_ped_is_using_args(player, true), [0x1111, 0x2222, 1],);
     }
 }
